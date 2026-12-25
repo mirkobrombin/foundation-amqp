@@ -1,0 +1,37 @@
+package amqp
+
+import std.text
+import stream
+
+// Why something was not done.
+enum Error {
+    // The server has refused it. Holds what it said.
+    Refused(reason String)
+    // No queue takes the message, and it must arrive.
+    Unrouted
+    // The connection was lost since the message came, so it went back to its
+    // queue and will come again.
+    Old
+    // The connection could not be made, or was lost. After `Publish` nobody
+    // knows whether the message has arrived.
+    Network(reason stream.Error)
+    // The server speaks something else.
+    Protocol
+    // It cannot be asked so. Holds what is wrong.
+    Unusable(reason String)
+    // The client has ended.
+    Gone
+}
+
+// Tells why something was not done, for people.
+fn Reason(error Error) String {
+    match error {
+        Refused(reason): text.Copy(reason)
+        Unrouted: "no queue takes the message"
+        Old: "the message went back to its queue"
+        Network(reason): stream.Reason(reason)
+        Protocol: "the server speaks something else"
+        Unusable(reason): text.Copy(reason)
+        Gone: "the client has ended"
+    }
+}

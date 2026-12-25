@@ -1,0 +1,193 @@
+package amqp
+
+import keeper
+import octets
+import std.text
+import std.time
+import stream
+import vec
+
+// A connection, and what came over it last.
+struct step {
+    line own stream.Stream
+    data octets.Octets
+}
+
+// Connects, and waits until the server knows the client.
+task enter($config Config) Result<keeper.Fresh<terms>, Error> {
+    const fault = shortFault(config.Space, "the space")
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const dialing = stream.Dial(config.target())
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var hello = octets.FromText("AMQP")
+    hello.PushBig(2305, 4)
+    const greeting = spawn exchange($line, $hello, 10)
+    const greeted = $greeting.wait()
+    const first = greeted else reason {
+        return .Err(reason)
+    }
+    const step { line as open data } = first
+    var out = octets.New()
+    addMethod(&out, 0, startMethod(config))
+    const proving = spawn exchange($open, $out, 30)
+    const proved = $proving.wait()
+    const second = proved else reason {
+        return .Err(reason)
+    }
+    const step { line as known data as offer } = second
+    const terms = termsOf($offer, config) else {
+        return .Err(.Protocol)
+    }
+    var last = octets.New()
+    addMethod(&last, 0, tuneMethod(terms))
+    addMethod(&last, 0, spaceMethod(config.Space))
+    const opening = spawn exchange($known, $last, 41)
+    const opened = $opening.wait()
+    const third = opened else reason {
+        return .Err(reason)
+    }
+    const step { line as ready data as nothing } = third
+    .Ok(keeper.Fresh<terms> { Line = ready Word = terms })
+}
+
+// Writes something and waits for a method about the connection.
+task exchange(
+    $start own stream.Stream,
+    $data octets.Octets,
+    wanted u64
+) Result<step, Error> {
+    const writing = start.Write($data)
+    const written = $writing.wait()
+    const open = written else reason {
+        return .Err(.Network(reason = reason))
+    }
+    var line = open
+    while true {
+        match takeFrame(&line, 131072) {
+            Frame(frame): {
+                if isMethod(frame, wanted) {
+                    return .Ok(step { line = line data = frame.data.Copy() })
+                }
+                if frame.kind != 8 return .Err(faultOf(frame))
+            }
+            Wrong: {
+                return .Err(.Protocol)
+            }
+            Nothing: {
+                const reading = line.More()
+                const read = $reading.wait()
+                const next = read else reason {
+                    return .Err(.Network(reason = reason))
+                }
+                line = next
+            }
+        }
+    }
+    .Err(.Protocol)
+}
+
+fn isMethod(frame frame, wanted u64) bool {
+    if frame.kind != 1 || frame.data.Len() < 4 return false
+    frame.data.Big(0, 2) == 10 && frame.data.Big(2, 2) == wanted
+}
+
+fn faultOf(frame frame) Error {
+    if frame.kind != 1 return .Protocol
+    const said = saidOf(frame.data.Copy()) else {
+        return .Protocol
+    }
+    match said {
+        Ending(fault): .Refused(reason = text.Copy(fault.reason))
+        _: .Protocol
+    }
+}
+
+fn flag(name String) Field {
+    Field { Name = text.Copy(name) Value = .Flag(value = true) }
+}
+
+fn words(name String, value String) Field {
+    Field { Name = text.Copy(name) Value = .Words(value = text.Copy(value)) }
+}
+
+// Answers the greeting: who the client is, what it can do, and its password.
+fn startMethod(config Config) octets.Octets {
+    var skills = vec.New<Field>()
+    skills.Push(flag("publisher_confirms"))
+    skills.Push(flag("basic.nack"))
+    skills.Push(flag("consumer_cancel_notify"))
+    // So the server tells why it does not let the client in.
+    skills.Push(flag("authentication_failure_close"))
+    var about = vec.New<Field>()
+    about.Push(words("product", "amqp"))
+    about.Push(words("platform", "Foundation"))
+    if config.Name != "" {
+        about.Push(words("connection_name", config.Name))
+    }
+    about.Push(Field { Name = "capabilities" Value = .Table(fields = skills) })
+    var out = method(10, 11)
+    addFields(&out, about)
+    addShort(&out, "PLAIN")
+    var secret = octets.New()
+    secret.Push(0)
+    secret.AddText(config.User)
+    secret.Push(0)
+    secret.AddText(config.Password)
+    addLong(&out, secret)
+    addShort(&out, "en_US")
+    out
+}
+
+// Returns the smaller number, where 0 stands for no limit.
+fn least(offer u64, wanted u64) u64 {
+    if offer == 0 || offer > wanted return wanted
+    offer
+}
+
+fn termsOf($data octets.Octets, config Config) Option<terms> {
+    var from = octets.Read($data)
+    if !from.Skip(4) return .None
+    const channels = from.Big(2) else {
+        return .None
+    }
+    const largest = from.Big(4) else {
+        return .None
+    }
+    const silence = from.Big(2) else {
+        return .None
+    }
+    // No frame may be smaller than this.
+    if largest > 0 && largest < 4096 return .None
+    .Some(terms {
+        channels = least(channels, 2047)
+        // Eight bytes go around the contents of each frame.
+        largest = least(largest, 131072) - 8
+        silence = least(silence, secondsOf(config.Silence))
+    })
+}
+
+fn secondsOf(duration time.Duration) u64 {
+    const all = millisecondsOf(duration) / 1000
+    if all < 1 return 1
+    if all > 65535 return 65535
+    all
+}
+
+fn tuneMethod(terms terms) octets.Octets {
+    var out = method(10, 31)
+    out.PushBig(terms.channels, 2)
+    out.PushBig(terms.largest + 8, 4)
+    out.PushBig(terms.silence, 2)
+    out
+}
+
+fn spaceMethod(space String) octets.Octets {
+    var out = method(10, 40)
+    addShort(&out, space)
+    addShort(&out, "")
+    out.Push(0)
+    out
+}

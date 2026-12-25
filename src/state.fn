@@ -1,0 +1,605 @@
+package amqp
+
+import keeper
+import octets
+import std.concurrent
+import std.text
+import std.time
+import stream
+import vec
+
+// What the client tells its reader.
+enum Event {
+    // Holds a message for a consumer.
+    Arrived(delivery Delivery)
+    // A consumer gets no more messages, because its queue is gone or the
+    // server did not like something.
+    Ended(ending Ending)
+    // Something that was there before could not be made again after a new
+    // connection.
+    Problem(reason String)
+    // The connection is lost, and the client tries to get it back. All
+    // messages that were not done go back to their queues.
+    Lost(reason String)
+    // The connection is there again. The queues, the exchanges and the
+    // consumers that this client has made come back too.
+    Back
+}
+
+// A message for a consumer. It must be confirmed.
+struct Delivery {
+    // Holds the message.
+    Message Message
+    // Holds the number of the consumer.
+    Consumer u64
+    // Tells that somebody had it before and did not finish.
+    IsAgain bool
+    tag u64
+    round u64
+
+    // Returns another one with the same contents.
+    fn Copy(self) Delivery {
+        Delivery {
+            Message = self.Message.Copy()
+            Consumer = self.Consumer
+            IsAgain = self.IsAgain
+            tag = self.tag
+            round = self.round
+        }
+    }
+}
+
+// Which consumer has ended, and why.
+struct Ending {
+    // Holds the number of the consumer.
+    Consumer u64
+    // Holds the reason, for people.
+    Reason String
+}
+
+// What somebody wants to be done.
+enum wish {
+    Order(order order)
+    Publish(message Message)
+    Consume(config ConsumerConfig)
+    Cancel(consumer u64)
+    Settle(answer answer)
+}
+
+// What became of a message.
+struct answer {
+    consumer u64
+    tag u64
+    round u64
+    isDone bool
+    isBack bool
+}
+
+@concurrent.Transferable()
+struct job {
+    wish wish
+    reply Sender<outcome>
+}
+
+struct outcome {
+    result Result<found, Error>
+}
+
+// An order that the server has not answered yet.
+@concurrent.Transferable()
+struct sentOrder {
+    data octets.Octets
+    change change
+    // Holds who waits, or nothing for one that a new connection repeats.
+    reply Option<Sender<outcome>>
+}
+
+// What the server says to an order.
+enum verdict {
+    Good(found found)
+    Bad(reason String)
+}
+
+// A message that the server has not confirmed yet.
+@concurrent.Transferable()
+struct sentMessage {
+    tag u64
+    key String
+    // Holds the bytes only when the message may come back.
+    data octets.Octets
+    isReturned bool
+    reply Sender<outcome>
+}
+
+// The channel for the messages to one exchange. When the server closes it,
+// something is wrong with the exchange, so all its messages have failed.
+@concurrent.Transferable()
+struct publisher {
+    channel u64
+    exchange String
+    last u64
+    open vec.Vec<sentMessage>
+}
+
+@concurrent.Transferable()
+struct consumer {
+    id u64
+    channel u64
+    config ConsumerConfig
+    // Holds who waits until it begins or ends.
+    reply Option<Sender<outcome>>
+    // Counts the messages that are in work.
+    open u64
+    isBegun bool
+    isEnded bool
+}
+
+// A message whose bytes have not all come yet.
+@concurrent.Transferable()
+struct gathering {
+    channel u64
+    isReturn bool
+    arrival arrival
+    size u64
+    isKnown bool
+}
+
+// What the server allows.
+struct terms {
+    channels u64
+    largest u64
+    silence u64
+}
+
+// All that is known about the talk with a server. Channel 1 is for orders,
+// which the server answers one after another.
+@concurrent.Transferable()
+struct state implements keeper.Talk<job, Event, outcome, terms> {
+    config Config
+    terms terms
+    // Counts the connections, for a message can only be confirmed over the one
+    // that it came by.
+    round u64
+    lastId u64
+    orders vec.Vec<sentOrder>
+    // Counts the orders that repeat what was there before. Until they are
+    // done, messages and consumers wait.
+    repeats usize
+    held octets.Octets
+    facts vec.Vec<fact>
+    publishers vec.Vec<publisher>
+    consumers vec.Vec<consumer>
+    // Holds the channels that are closed here but not yet there.
+    closing vec.Words
+    gatherings vec.Vec<gathering>
+    fault String
+    events vec.Vec<Event>
+    ready vec.Vec<keeper.Due<outcome>>
+    written vec.Vec<Sender<outcome>>
+
+    fn Connect(self) Task<Result<keeper.Fresh<terms>, String>> {
+        spawn reconnect(self.config.Copy())
+    }
+
+    fn Resume(&self, $word terms, &out octets.Octets) Event {
+        self.terms = word
+        self.round += 1
+        addMethod(&out, 1, openMethod())
+        self.repeat(&out)
+        .Back
+    }
+
+    fn Read(
+        &self,
+        &line stream.Stream,
+        room usize,
+        &out octets.Octets
+    ) Option<String> {
+        while self.events.Len() < room {
+            const next = takeFrame(&line, self.terms.largest)
+            match next {
+                Nothing: {
+                    return .None
+                }
+                Wrong: {
+                    return .Some(Reason(.Protocol))
+                }
+                Frame(frame): {
+                    if !self.enter($frame, &out) {
+                        return .Some(self.reason())
+                    }
+                }
+            }
+        }
+        .None
+    }
+
+    fn Start(&self, $job job, &out octets.Octets) void {
+        const job { wish reply } = job
+        match wish {
+            Order(order): {
+                const order { data change } = order
+                self.order(
+                    sentOrder {
+                    data = data
+                    change = change
+                    reply = .Some(reply)
+                },
+                    &out
+                )
+            }
+            Publish(message): self.publish(message, $reply, &out)
+            Consume(config): self.consume($config, $reply, &out)
+            Cancel(id): self.cancel(id, $reply, &out)
+            Settle(answer): self.settle(answer, $reply, &out)
+        }
+    }
+
+    fn Ask(&self, &out octets.Octets) void {
+        addFrame(&out, 8, 0, octets.New())
+    }
+
+    fn Event(&self) Option<Event> {
+        self.events.Remove(0)
+    }
+
+    fn Answer(&self) Option<keeper.Due<outcome>> {
+        self.ready.Remove(0)
+    }
+
+    fn Written(&self, fault Option<stream.Error>) void {
+        while !self.written.IsEmpty() {
+            const reply = self.written.Remove(0) else {
+                return
+            }
+            match fault {
+                Some(reason): self.give($reply, lost())
+                None: self.give($reply, number(0))
+            }
+        }
+    }
+
+    fn Lost(&self, loss keeper.Loss) keeper.Verdict<Event> {
+        self.loseOrders()
+        self.losePublishers()
+        self.loseConsumers()
+        self.repeats = 0
+        self.held = octets.New()
+        self.closing = vec.NewWords()
+        self.gatherings = vec.New<gathering>()
+        self.fault = ""
+        const event = Event.Lost(reason = keeper.Reason(loss))
+        keeper.Verdict<Event> { Event = event IsLast = false }
+    }
+
+    fn Leave(&self, &out octets.Octets) void {
+        out.Add(self.held)
+        addMethod(&out, 0, closeMethod(10, 50))
+    }
+
+    // The server speaks by itself in half of the time that was agreed on, so
+    // there is no need for an answer.
+    fn Terms(self) keeper.Terms {
+        keeper.Terms {
+            Silence = time.Milliseconds(self.terms.silence * 500)
+            Patience = time.Milliseconds(self.terms.silence * 1000)
+            Room = 256
+        }
+    }
+
+    fn IsBusy(self) bool {
+        var out = !self.orders.IsEmpty()
+        self.publishers.Each(fn(at usize, one publisher) void capture(&out) {
+            out = out || !one.open.IsEmpty()
+        })
+        self.consumers.Each(fn(at usize, one consumer) void capture(&out) {
+            out = out || one.reply.IsSome()
+        })
+        out
+    }
+}
+
+fn number(value u64) outcome {
+    outcome { result = .Ok(found { number = value other = 0 name = "" }) }
+}
+
+fn failure($error Error) outcome {
+    outcome { result = .Err(error) }
+}
+
+fn refused(reason String) outcome {
+    failure(.Refused(reason = text.Copy(reason)))
+}
+
+fn lost() outcome {
+    failure(.Network(reason = .Closed))
+}
+
+methods state {
+    fn give(&self, $reply Sender<outcome>, $answer outcome) void {
+        self.ready.Push(keeper.Due<outcome> { Reply = reply Answer = answer })
+    }
+
+    // Tells whoever gave the first open order that the server ends the
+    // connection for it. All other things that it ends it for are the fault
+    // of the client itself.
+    fn blame(&self, reason String) void {
+        var nothing = octets.New()
+        self.finish(.Bad(reason = text.Copy(reason)), &nothing)
+    }
+
+    fn reason(self) String {
+        if self.fault == "" return Reason(.Protocol)
+        text.Copy(self.fault)
+    }
+
+    // Makes again what was there before, and begins with the consumers and
+    // the messages when all of it is there.
+    fn repeat(&self, &out octets.Octets) void {
+        var facts = vec.New<fact>()
+        self.facts.Each(fn(at usize, one fact) void capture(&facts) {
+            facts.Push(one.copy())
+        })
+        self.repeats = facts.Len()
+        while !facts.IsEmpty() {
+            const next = facts.Remove(0) else {
+                break
+            }
+            const fact { queue exchange data } = next
+            const again = sentOrder {
+                data = data
+                change = .Nothing
+                reply = .None
+            }
+            self.order($again, &out)
+        }
+        if self.repeats == 0 {
+            self.release(&out)
+        }
+    }
+
+    fn release(&self, &out octets.Octets) void {
+        self.consumers.Each(fn(at usize, one consumer) void capture(&out) {
+            addConsumer(&out, one.channel, one.config)
+        })
+        const held = replace self.held with octets.New()
+        out.Add(held)
+    }
+
+    fn order(&self, $order sentOrder, &out octets.Octets) void {
+        addMethod(&out, 1, order.data)
+        self.orders.Push($order)
+    }
+
+    // Finishes the order that was sent first.
+    fn finish(
+        &self,
+        $result verdict,
+        &out octets.Octets
+    ) void {
+        const next = self.orders.Remove(0) else {
+            return
+        }
+        const sentOrder { data change reply } = next
+        match reply {
+            Some(waiting): {
+                self.finishOrder($waiting, $result, $change)
+            }
+            None: {
+                self.finishRepeat($result, &out)
+            }
+        }
+    }
+
+    fn finishOrder(
+        &self,
+        $reply Sender<outcome>,
+        $result verdict,
+        $change change
+    ) void {
+        match result {
+            Good(found): {
+                apply(&self.facts, $change)
+                self.give($reply, outcome { result = .Ok(found) })
+            }
+            Bad(reason): self.give($reply, refused(reason))
+        }
+    }
+
+    fn finishRepeat(
+        &self,
+        $result verdict,
+        &out octets.Octets
+    ) void {
+        match result {
+            Good(found): {}
+            Bad(reason): self.events.Push(.Problem(reason = reason))
+        }
+        self.repeats -= 1
+        if self.repeats == 0 {
+            self.release(&out)
+        }
+    }
+
+    // The server has closed the channel for orders, because it did not like
+    // the first one. It has not looked at the others, so they go out again.
+    fn reopen(&self, reason String, &out octets.Octets) void {
+        addMethod(&out, 1, method(20, 41))
+        addMethod(&out, 1, openMethod())
+        self.finish(.Bad(reason = text.Copy(reason)), &out)
+        self.orders.Each(fn(at usize, one sentOrder) void capture(&out) {
+            addMethod(&out, 1, one.data)
+        })
+    }
+
+    fn enter(&self, $frame frame, &out octets.Octets) bool {
+        const frame { kind channel data } = frame
+        if kind == 8 return true
+        if kind == 2 return self.enterHead(channel, $data, &out)
+        if kind == 3 return self.enterBody(channel, data, &out)
+        if kind != 1 return false
+        const said = saidOf($data) else {
+            return false
+        }
+        if self.isClosing(channel) return self.enterClosing(channel, said)
+        self.enterMethod(channel, $said, &out)
+    }
+
+    fn enterMethod(
+        &self,
+        channel u64,
+        $said said,
+        &out octets.Octets
+    ) bool {
+        match said {
+            Delivered(arrival): self.gather(channel, false, $arrival)
+            Returned(arrival): self.gather(channel, true, $arrival)
+            Confirmed(confirm): self.confirm(channel, confirm)
+            Began: self.begin(channel)
+            Stopped: self.stop(channel, "", &out)
+            Broken: self.stop(channel, "the queue is gone", &out)
+            Closing(reason): self.enterClose(channel, reason, &out)
+            Finished(found): self.finish(.Good(found = found), &out)
+            Ending(fault): {
+                addMethod(&out, 0, method(10, 51))
+                self.fault = text.Copy(fault.reason)
+                if fault.isAnswer {
+                    self.blame(fault.reason)
+                }
+                return false
+            }
+            Flow(isActive): {
+                var answer = method(20, 21)
+                answer.Push(bitOf(isActive, 0))
+                addMethod(&out, channel, answer)
+            }
+            Closed: {}
+            Nothing: {}
+        }
+        true
+    }
+
+    fn isClosing(self, channel u64) bool {
+        placeIn(self.closing, channel).IsSome()
+    }
+
+    // Only the end counts in a channel that is closed here already.
+    fn enterClosing(&self, channel u64, said said) bool {
+        match said {
+            Closed: {
+                self.closing = without(self.closing, channel)
+            }
+            _: {}
+        }
+        true
+    }
+
+    // The server closes a channel.
+    fn enterClose(
+        &self,
+        channel u64,
+        reason String,
+        &out octets.Octets
+    ) void {
+        self.dropGathering(channel)
+        if channel == 1 {
+            self.reopen(reason, &out)
+            return
+        }
+        addMethod(&out, channel, method(20, 41))
+        match self.publisherAt(channel) {
+            Some(at): {
+                self.endPublisher(at, reason)
+            }
+            None: {
+                self.endConsumer(channel, reason)
+            }
+        }
+    }
+
+    fn publisherAt(self, channel u64) Option<usize> {
+        var out Option<usize> = .None
+        self.publishers.Each(
+            fn(at usize, one publisher) void capture(&out, channel) {
+                if one.channel == channel {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    fn publisherOf(self, exchange String) Option<usize> {
+        var out Option<usize> = .None
+        self.publishers.Each(
+            fn(at usize, one publisher) void capture(&out, exchange) {
+                if text.Equal(one.exchange, exchange) {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    fn consumerAt(self, channel u64) Option<usize> {
+        var out Option<usize> = .None
+        self.consumers.Each(
+            fn(at usize, one consumer) void capture(&out, channel) {
+                if one.channel == channel {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    fn consumerOf(self, id u64) Option<usize> {
+        var out Option<usize> = .None
+        self.consumers.Each(
+            fn(at usize, one consumer) void capture(&out, id) {
+                if one.id == id {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    // Returns a channel that nobody uses, or nothing when there is none.
+    fn freeChannel(self) Option<u64> {
+        var used = self.closing.Copy()
+        self.publishers.Each(fn(at usize, one publisher) void capture(&used) {
+            used.Push(one.channel)
+        })
+        self.consumers.Each(fn(at usize, one consumer) void capture(&used) {
+            used.Push(one.channel)
+        })
+        var out u64 = 2
+        while placeIn(used, out).IsSome() {
+            out += 1
+        }
+        if out > self.terms.channels return .None
+        .Some(out)
+    }
+}
+
+fn placeIn(words vec.Words, value u64) Option<usize> {
+    var at usize = 0
+    while at < words.Len() {
+        if words.At(at) == value return .Some(at)
+        at += 1
+    }
+    .None
+}
+
+fn without(words vec.Words, value u64) vec.Words {
+    var out = vec.NewWords()
+    var at usize = 0
+    while at < words.Len() {
+        if words.At(at) != value {
+            out.Push(words.At(at))
+        }
+        at += 1
+    }
+    out
+}

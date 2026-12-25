@@ -1,0 +1,313 @@
+package amqp
+
+import octets
+import reals
+import std.text
+import vec
+
+// A value in the headers of a message, or among the arguments of a queue.
+enum Value {
+    // There is no value.
+    Nothing
+    // Holds yes or no.
+    Flag(value bool)
+    // Holds a whole number.
+    Integer(value i64)
+    // Holds a number with a fraction.
+    Real(value f64)
+    // Holds words.
+    Words(value String)
+    // Holds bytes.
+    Data(value octets.Octets)
+    // Holds seconds since the start of 1970.
+    Time(value u64)
+    // Holds several values.
+    List(values vec.Vec<Value>)
+    // Holds values with names.
+    Table(fields vec.Vec<Field>)
+}
+
+// A name and a value.
+struct Field {
+    // Holds the name, up to 255 bytes.
+    Name String
+    // Holds the value.
+    Value Value
+
+    // Returns another one with the same contents.
+    fn Copy(self) Field {
+        Field { Name = text.Copy(self.Name) Value = CopyValue(self.Value) }
+    }
+}
+
+// Returns another value with the same contents.
+fn CopyValue(value Value) Value {
+    match value {
+        Nothing: .Nothing
+        Flag(held): .Flag(value = held)
+        Integer(held): .Integer(value = held)
+        Real(held): .Real(value = held)
+        Words(held): .Words(value = text.Copy(held))
+        Data(held): .Data(value = held.Copy())
+        Time(held): .Time(value = held)
+        List(values): .List(values = copyValues(values))
+        Table(fields): .Table(fields = copyFields(fields))
+    }
+}
+
+fn copyValues(values vec.Vec<Value>) vec.Vec<Value> {
+    var out = vec.New<Value>()
+    values.Each(fn(at usize, one Value) void capture(&out) {
+        out.Push(CopyValue(one))
+    })
+    out
+}
+
+fn copyFields(fields vec.Vec<Field>) vec.Vec<Field> {
+    var out = vec.New<Field>()
+    fields.Each(fn(at usize, one Field) void capture(&out) {
+        out.Push(one.Copy())
+    })
+    out
+}
+
+// Returns the value with a name out of a list of them.
+fn Lookup(fields vec.Vec<Field>, name String) Option<Value> {
+    var out Option<Value> = .None
+    fields.Each(fn(at usize, one Field) void capture(&out, name) {
+        if out.IsNone() && text.Equal(one.Name, name) {
+            out = .Some(CopyValue(one.Value))
+        }
+    })
+    out
+}
+
+// Adds a string of up to 255 bytes. Longer ones are refused before.
+fn addShort(&out octets.Octets, words String) void {
+    const data = octets.FromText(words)
+    out.Push(u64.From(data.Len()))
+    out.Add(data)
+}
+
+fn addLong(&out octets.Octets, data octets.Octets) void {
+    out.PushBig(u64.From(data.Len()), 4)
+    out.Add(data)
+}
+
+fn addFields(&out octets.Octets, fields vec.Vec<Field>) void {
+    var inner = octets.New()
+    fields.Each(fn(at usize, one Field) void capture(&inner) {
+        addShort(&inner, one.Name)
+        addValue(&inner, one.Value)
+    })
+    addLong(&out, inner)
+}
+
+fn addSigned(&out octets.Octets, sign String, bits u64) void {
+    out.AddText(sign)
+    out.PushBig(bits, 8)
+}
+
+fn addValue(&out octets.Octets, value Value) void {
+    match value {
+        Nothing: out.AddText("V")
+        Flag(held): {
+            out.AddText("t")
+            out.Push(bitOf(held, 0))
+        }
+        Integer(held): addSigned(&out, "l", octets.Unsigned(held))
+        Real(held): addSigned(&out, "d", reals.Bits(held))
+        Words(held): {
+            out.AddText("S")
+            addLong(&out, octets.FromText(held))
+        }
+        Data(held): {
+            out.AddText("x")
+            addLong(&out, held)
+        }
+        Time(held): addSigned(&out, "T", held)
+        List(values): {
+            var inner = octets.New()
+            values.Each(fn(at usize, one Value) void capture(&inner) {
+                addValue(&inner, one)
+            })
+            out.AddText("A")
+            addLong(&out, inner)
+        }
+        Table(fields): {
+            out.AddText("F")
+            addFields(&out, fields)
+        }
+    }
+}
+
+// Returns a bit at its place, when it is set.
+fn bitOf(isSet bool, place u64) u64 {
+    const one u64 = 1
+    if !isSet return 0
+    one << place
+}
+
+fn hasBit(bits u64, place u64) bool {
+    ((bits >> place) & 1) == 1
+}
+
+fn textOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return data.Hex()
+    }
+    out
+}
+
+fn textIn(data octets.Octets, start usize, end usize) String {
+    textOf(data.Part(start, end))
+}
+
+fn takeShort(&from octets.Reader) Option<String> {
+    const size = from.Byte() else {
+        return .None
+    }
+    const data = from.Take(usize.From(size)) else {
+        return .None
+    }
+    .Some(textOf(data))
+}
+
+fn takeLong(&from octets.Reader) Option<octets.Octets> {
+    const size = from.Big(4) else {
+        return .None
+    }
+    from.Take(usize.From(size))
+}
+
+// Tables within tables end here, long before memory does.
+fn deepest() u64 {
+    32
+}
+
+fn takeFields(&from octets.Reader, depth u64) Option<vec.Vec<Field>> {
+    if depth > deepest() return .None
+    const data = takeLong(&from) else {
+        return .None
+    }
+    var inner = octets.Read($data)
+    var out = vec.New<Field>()
+    while inner.Left() > 0 {
+        const name = takeShort(&inner) else {
+            return .None
+        }
+        const value = takeValue(&inner, depth) else {
+            return .None
+        }
+        out.Push(Field { Name = name Value = value })
+    }
+    .Some(out)
+}
+
+fn takeValues(&from octets.Reader, depth u64) Option<vec.Vec<Value>> {
+    if depth > deepest() return .None
+    const data = takeLong(&from) else {
+        return .None
+    }
+    var inner = octets.Read($data)
+    var out = vec.New<Value>()
+    while inner.Left() > 0 {
+        const value = takeValue(&inner, depth) else {
+            return .None
+        }
+        out.Push($value)
+    }
+    .Some(out)
+}
+
+fn takeValue(&from octets.Reader, depth u64) Option<Value> {
+    const letter = from.Text(1) else {
+        return .None
+    }
+    const size = sizeOfNumber(letter)
+    if size > 0 return takeNumber(&from, letter, size)
+    if letter == "V" return .Some(.Nothing)
+    if letter == "F" {
+        const fields = takeFields(&from, depth + 1) else {
+            return .None
+        }
+        return .Some(.Table(fields = fields))
+    }
+    if letter == "A" {
+        const values = takeValues(&from, depth + 1) else {
+            return .None
+        }
+        return .Some(.List(values = values))
+    }
+    takeWords(&from, letter)
+}
+
+fn takeWords(&from octets.Reader, letter String) Option<Value> {
+    if letter != "S" && letter != "x" return .None
+    const data = takeLong(&from) else {
+        return .None
+    }
+    if letter == "x" return .Some(.Data(value = data))
+    // Some write bytes where words should be.
+    const words = data.Text() else {
+        return .Some(.Data(value = data))
+    }
+    .Some(.Words(value = words))
+}
+
+// Returns how many bytes a number takes, or 0 for other values. The letters
+// are those that servers use, which differ from the standard.
+fn sizeOfNumber(letter String) usize {
+    if text.Contains("tbB", letter) return 1
+    if text.Contains("su", letter) return 2
+    if text.Contains("Iif", letter) return 4
+    if text.Contains("lLdT", letter) return 8
+    if letter == "D" return 5
+    0
+}
+
+fn takeNumber(
+    &from octets.Reader,
+    letter String,
+    size usize
+) Option<Value> {
+    const bits = from.Big(size) else {
+        return .None
+    }
+    if letter == "t" return .Some(.Flag(value = bits != 0))
+    if letter == "T" return .Some(.Time(value = bits))
+    if letter == "d" return .Some(.Real(value = reals.FromBits(bits)))
+    if letter == "f" {
+        const wide = octets.Widened(bits, 8, 23)
+        return .Some(.Real(value = reals.FromBits(wide)))
+    }
+    if letter == "D" return .Some(decimalOf(bits))
+    if text.Contains("Bui", letter) {
+        return .Some(.Integer(value = octets.Signed(bits)))
+    }
+    .Some(.Integer(value = signedOf(bits, size)))
+}
+
+// Reads a number of `size` bytes whose first bit is the sign.
+fn signedOf(bits u64, size usize) i64 {
+    const width u64 = u64.From(size) * 8
+    const all u64 = 18446744073709551615
+    if width == 64 || !hasBit(bits, width - 1) return octets.Signed(bits)
+    // All bits above the number are set too.
+    octets.Signed(bits | (all - (bitOf(true, width) - 1)))
+}
+
+// Reads a number whose first byte tells how many digits are behind the point.
+fn decimalOf(bits u64) Value {
+    const low u64 = 4294967295
+    const whole = f64.From(signedOf(bits & low, 4)) else {
+        return .Nothing
+    }
+    var out = whole
+    var left = bits >> 32
+    while left > 0 {
+        out = out / 10.0
+        left -= 1
+    }
+    .Real(value = out)
+}

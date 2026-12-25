@@ -1,0 +1,291 @@
+package amqp
+
+import octets
+import stream
+
+// A piece of the talk in one channel.
+struct frame {
+    kind u64
+    channel u64
+    data octets.Octets
+}
+
+enum taken {
+    Frame(frame frame)
+    // There are not enough bytes.
+    Nothing
+    Wrong
+}
+
+fn takeFrame(&line stream.Stream, largest u64) taken {
+    if line.Len() < 7 return .Nothing
+    const start = line.From
+    const size = line.Held.Big(start + 3, 4)
+    if size > largest return .Wrong
+    const all = usize.From(size) + 8
+    if line.Len() < all return .Nothing
+    if line.At(all - 1) != 206 return .Wrong
+    const kind = line.At(0)
+    const channel = line.Held.Big(start + 1, 2)
+    line.Skip(7)
+    const data = line.Take(all - 8)
+    line.Skip(1)
+    .Frame(frame = frame { kind = kind channel = channel data = data })
+}
+
+fn addFrame(
+    &out octets.Octets,
+    kind u64,
+    channel u64,
+    data octets.Octets
+) void {
+    out.Push(kind)
+    out.PushBig(channel, 2)
+    out.PushBig(u64.From(data.Len()), 4)
+    out.Add(data)
+    out.Push(206)
+}
+
+// Starts a method, which has a number for what it is about and one of its own.
+fn method(about u64, number u64) octets.Octets {
+    var out = octets.New()
+    out.PushBig(about, 2)
+    out.PushBig(number, 2)
+    out
+}
+
+fn addMethod(&out octets.Octets, channel u64, data octets.Octets) void {
+    addFrame(&out, 1, channel, data)
+}
+
+fn openMethod() octets.Octets {
+    var out = method(20, 10)
+    addShort(&out, "")
+    out
+}
+
+fn closeMethod(about u64, number u64) octets.Octets {
+    var out = method(about, number)
+    out.PushBig(200, 2)
+    addShort(&out, "bye")
+    out.PushBig(0, 4)
+    out
+}
+
+// Adds a message with the frames for its bytes, none larger than the server
+// allows.
+fn addMessage(
+    &out octets.Octets,
+    channel u64,
+    message Message,
+    largest u64
+) void {
+    var start = method(60, 40)
+    start.PushBig(0, 2)
+    addShort(&start, message.Exchange)
+    addShort(&start, message.Key)
+    start.Push(bitOf(message.MustArrive, 0))
+    addMethod(&out, channel, start)
+    var head = octets.New()
+    addHead(&head, message)
+    addFrame(&out, 2, channel, head)
+    const step = usize.From(largest)
+    var at usize = 0
+    while at < message.Data.Len() {
+        var end = message.Data.Len()
+        if end - at > step {
+            end = at + step
+        }
+        addFrame(&out, 3, channel, message.Data.Part(at, end))
+        at = end
+    }
+}
+
+// A message that has begun to come.
+struct arrival {
+    // Holds the number for the answer, or 0 for one that comes back.
+    tag u64
+    isAgain bool
+    reason String
+    message Message
+}
+
+struct confirm {
+    tag u64
+    isAll bool
+    isTaken bool
+}
+
+// What comes of an order: a number, another one, and a name.
+struct found {
+    number u64
+    other u64
+    name String
+}
+
+// Why the server ends the connection.
+struct fault {
+    reason String
+    // Tells that it did not like something of this client.
+    isAnswer bool
+}
+
+// What the server says.
+enum said {
+    Delivered(arrival arrival)
+    Returned(arrival arrival)
+    Confirmed(confirm confirm)
+    // A consumer has begun.
+    Began
+    // A consumer has ended because the client wants it.
+    Stopped
+    // A consumer has ended by itself.
+    Broken
+    // The server closes a channel.
+    Closing(reason String)
+    // A channel is closed.
+    Closed
+    Flow(isActive bool)
+    Finished(found found)
+    // The server ends the connection.
+    Ending(fault fault)
+    Nothing
+}
+
+fn saidOf($data octets.Octets) Option<said> {
+    var from = octets.Read($data)
+    const about = from.Big(2) else {
+        return .None
+    }
+    const number = from.Big(2) else {
+        return .None
+    }
+    if about == 10 && number == 50 {
+        const reason = reasonOf(&from)
+        const method = from.Big(4) else {
+            return .None
+        }
+        const fault = fault { reason = reason isAnswer = method != 0 }
+        return .Some(.Ending(fault = fault))
+    }
+    if about == 20 return channelSaid(number, &from)
+    if about == 40 return .Some(.Finished(found = found {
+        number = 0
+        other = 0
+        name = ""
+    }))
+    if about == 50 return queueSaid(number, &from)
+    if about == 60 return basicSaid(number, &from)
+    .Some(.Nothing)
+}
+
+// Reads why the server closes something.
+fn reasonOf(&from octets.Reader) String {
+    if !from.Skip(2) return ""
+    const words = takeShort(&from) else {
+        return ""
+    }
+    words
+}
+
+fn channelSaid(number u64, &from octets.Reader) Option<said> {
+    if number == 40 return .Some(.Closing(reason = reasonOf(&from)))
+    if number == 41 return .Some(.Closed)
+    if number != 20 return .Some(.Nothing)
+    const isActive = from.Byte() else {
+        return .None
+    }
+    .Some(.Flow(isActive = isActive != 0))
+}
+
+fn queueSaid(number u64, &from octets.Reader) Option<said> {
+    var out = found { number = 0 other = 0 name = "" }
+    if number == 11 {
+        const name = takeShort(&from) else {
+            return .None
+        }
+        out.name = name
+    }
+    const hasCount = number == 11 || number == 31 || number == 41
+    if hasCount {
+        const count = from.Big(4) else {
+            return .None
+        }
+        out.number = count
+    }
+    if number == 11 {
+        const count = from.Big(4) else {
+            return .None
+        }
+        out.other = count
+    }
+    .Some(.Finished(found = out))
+}
+
+fn basicSaid(number u64, &from octets.Reader) Option<said> {
+    if number == 21 return .Some(.Began)
+    if number == 30 return .Some(.Broken)
+    if number == 31 return .Some(.Stopped)
+    if number == 50 return returned(&from)
+    if number == 60 return delivered(&from)
+    if number == 80 || number == 120 return confirmed(number == 80, &from)
+    .Some(.Nothing)
+}
+
+fn confirmed(isTaken bool, &from octets.Reader) Option<said> {
+    const tag = from.Big(8) else {
+        return .None
+    }
+    const bits = from.Byte() else {
+        return .None
+    }
+    .Some(.Confirmed(confirm = confirm {
+        tag = tag
+        isAll = hasBit(bits, 0)
+        isTaken = isTaken
+    }))
+}
+
+fn returned(&from octets.Reader) Option<said> {
+    const reason = reasonOf(&from)
+    const found = arrivalOf(0, false, &from) else {
+        return .None
+    }
+    var out = found
+    out.reason = reason
+    .Some(.Returned(arrival = out))
+}
+
+fn delivered(&from octets.Reader) Option<said> {
+    const name = takeShort(&from)
+    if name.IsNone() return .None
+    const tag = from.Big(8) else {
+        return .None
+    }
+    const bits = from.Byte() else {
+        return .None
+    }
+    const found = arrivalOf(tag, hasBit(bits, 0), &from) else {
+        return .None
+    }
+    .Some(.Delivered(arrival = found))
+}
+
+fn arrivalOf(
+    tag u64,
+    isAgain bool,
+    &from octets.Reader
+) Option<arrival> {
+    const exchange = takeShort(&from) else {
+        return .None
+    }
+    const key = takeShort(&from) else {
+        return .None
+    }
+    .Some(arrival {
+        tag = tag
+        isAgain = isAgain
+        reason = ""
+        message = NewMessage(exchange, key, octets.New())
+    })
+}

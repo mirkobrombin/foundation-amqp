@@ -1,0 +1,312 @@
+package amqp
+
+import octets
+import std.format
+import std.parse
+import std.text
+import std.time
+import vec
+
+// A message to or from the server.
+struct Message {
+    // Holds the exchange that gives it to the queues. The one without a name
+    // gives it to the queue that has the key as its name.
+    Exchange String
+    // Holds the key by which the exchange chooses the queues.
+    Key String
+    // Tells that `Publish` fails with `Unrouted` when no queue takes it.
+    MustArrive bool
+    // Holds the bytes.
+    Data octets.Octets
+    // Tells that a lasting queue keeps it when the server starts again.
+    IsKept bool
+    // Holds what the bytes are, such as `application/json`, or nothing.
+    Type String
+    // Holds how the bytes are packed, such as `gzip`, or nothing.
+    Encoding String
+    // Holds names and values of the program.
+    Headers vec.Vec<Field>
+    // Holds how urgent it is, for queues that look at it.
+    Priority u64
+    // Holds a sign that an answer repeats, or nothing.
+    Token String
+    // Holds the queue for answers, or nothing.
+    ReplyTo String
+    // Holds after how long the queue drops it, or zero for never. It counts in
+    // thousandths of a second.
+    Expires time.Duration
+    // Holds an id, or nothing.
+    Id String
+    // Holds when it was made, in seconds since the start of 1970, or 0.
+    Time u64
+    // Holds what kind of message it is, or nothing.
+    Kind String
+    // Holds the user who sent it. The server checks it, unless it is empty.
+    User String
+    // Holds the name of the program that sent it, or nothing.
+    Program String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Message {
+        Message {
+            Exchange = text.Copy(self.Exchange)
+            Key = text.Copy(self.Key)
+            MustArrive = self.MustArrive
+            Data = self.Data.Copy()
+            IsKept = self.IsKept
+            Type = text.Copy(self.Type)
+            Encoding = text.Copy(self.Encoding)
+            Headers = copyFields(self.Headers)
+            Priority = self.Priority
+            Token = text.Copy(self.Token)
+            ReplyTo = text.Copy(self.ReplyTo)
+            Expires = self.Expires
+            Id = text.Copy(self.Id)
+            Time = self.Time
+            Kind = text.Copy(self.Kind)
+            User = text.Copy(self.User)
+            Program = text.Copy(self.Program)
+        }
+    }
+}
+
+// Makes a message for an exchange, which is kept. Its other fields can be set
+// afterwards.
+fn NewMessage(exchange String, key String, data octets.Octets) Message {
+    Message {
+        Exchange = text.Copy(exchange)
+        Key = text.Copy(key)
+        MustArrive = false
+        Data = data.Copy()
+        IsKept = true
+        Type = ""
+        Encoding = ""
+        Headers = vec.New<Field>()
+        Priority = 0
+        Token = ""
+        ReplyTo = ""
+        Expires = time.Seconds(0)
+        Id = ""
+        Time = 0
+        Kind = ""
+        User = ""
+        Program = ""
+    }
+}
+
+// Makes a message for one queue, which must be there.
+fn ToQueue(queue String, data octets.Octets) Message {
+    var out = NewMessage("", queue, data)
+    out.MustArrive = true
+    out
+}
+
+fn shortFault(words String, what String) String {
+    if octets.FromText(words).Len() <= 255 return ""
+    what + " is longer than 255 bytes"
+}
+
+fn fieldsFault(fields vec.Vec<Field>) String {
+    var out = ""
+    fields.Each(fn(at usize, one Field) void capture(&out) {
+        if out == "" {
+            out = fieldFault(one)
+        }
+    })
+    out
+}
+
+fn fieldFault(field Field) String {
+    const fault = shortFault(field.Name, "the name of a value")
+    if fault != "" return fault
+    valueFault(field.Value)
+}
+
+fn valueFault(value Value) String {
+    match value {
+        Table(fields): fieldsFault(fields)
+        List(values): valuesFault(values)
+        _: ""
+    }
+}
+
+fn valuesFault(values vec.Vec<Value>) String {
+    var out = ""
+    values.Each(fn(at usize, one Value) void capture(&out) {
+        if out == "" {
+            out = valueFault(one)
+        }
+    })
+    out
+}
+
+// Tells what is wrong with a message, or nothing.
+fn messageFault(message Message) String {
+    if message.Priority > 255 return "the priority is above 255"
+    var words = vec.New<String>()
+    words.Push(shortFault(message.Exchange, "the exchange"))
+    words.Push(shortFault(message.Key, "the key"))
+    words.Push(shortFault(message.Type, "the type"))
+    words.Push(shortFault(message.Encoding, "the encoding"))
+    words.Push(shortFault(message.Token, "the token"))
+    words.Push(shortFault(message.ReplyTo, "the queue for answers"))
+    words.Push(shortFault(message.Id, "the id"))
+    words.Push(shortFault(message.Kind, "the kind"))
+    words.Push(shortFault(message.User, "the user"))
+    words.Push(shortFault(message.Program, "the name of the program"))
+    words.Push(fieldsFault(message.Headers))
+    firstFault(words)
+}
+
+fn firstFault(words vec.Vec<String>) String {
+    var out = ""
+    words.Each(fn(at usize, one String) void capture(&out) {
+        if out == "" {
+            out = text.Copy(one)
+        }
+    })
+    out
+}
+
+fn millisecondsOf(duration time.Duration) u64 {
+    const all = duration.Nanoseconds()
+    if all <= 0 return 0
+    (octets.Unsigned(all) + 999999) / 1000000
+}
+
+// The properties of a message as bytes, and which of them are there.
+struct properties {
+    flags u64
+    data octets.Octets
+
+    fn note(&self, place u64) void {
+        self.flags = self.flags | bitOf(true, place)
+    }
+
+    fn words(&self, place u64, words String) void {
+        if words != "" {
+            self.note(place)
+            addShort(&self.data, words)
+        }
+    }
+
+    fn byte(&self, place u64, value u64) void {
+        if value > 0 {
+            self.note(place)
+            self.data.Push(value)
+        }
+    }
+}
+
+// Adds the size and the properties of a message.
+fn addHead(&out octets.Octets, message Message) void {
+    var all = properties { flags = 0 data = octets.New() }
+    all.words(15, message.Type)
+    all.words(14, message.Encoding)
+    if message.Headers.Len() > 0 {
+        all.note(13)
+        addFields(&all.data, message.Headers)
+    }
+    all.byte(12, 2 if message.IsKept else 1)
+    all.byte(11, message.Priority)
+    all.words(10, message.Token)
+    all.words(9, message.ReplyTo)
+    all.words(8, waitText(message.Expires))
+    all.words(7, message.Id)
+    if message.Time > 0 {
+        all.note(6)
+        all.data.PushBig(message.Time, 8)
+    }
+    all.words(5, message.Kind)
+    all.words(4, message.User)
+    all.words(3, message.Program)
+    out.PushBig(60, 2)
+    out.PushBig(0, 2)
+    out.PushBig(u64.From(message.Data.Len()), 8)
+    out.PushBig(all.flags, 2)
+    out.Add(all.data)
+}
+
+fn waitText(duration time.Duration) String {
+    const wait = millisecondsOf(duration)
+    if wait == 0 return ""
+    format.U64(wait)
+}
+
+// The size and the properties of a message that is about to come.
+struct head {
+    size u64
+    message Message
+}
+
+// Reads properties, as long as nothing was wrong.
+struct properReader {
+    flags u64
+    from octets.Reader
+    isWrong bool
+
+    fn words(&self, place u64) String {
+        if self.isWrong || !hasBit(self.flags, place) return ""
+        const out = takeShort(&self.from) else {
+            self.isWrong = true
+            return ""
+        }
+        out
+    }
+
+    fn number(&self, place u64, size usize) u64 {
+        if self.isWrong || !hasBit(self.flags, place) return 0
+        const out = self.from.Big(size) else {
+            self.isWrong = true
+            return 0
+        }
+        out
+    }
+
+    fn fields(&self) vec.Vec<Field> {
+        if self.isWrong || !hasBit(self.flags, 13) return vec.New<Field>()
+        const out = takeFields(&self.from, 0) else {
+            self.isWrong = true
+            return vec.New<Field>()
+        }
+        out
+    }
+}
+
+fn headOf($data octets.Octets) Option<head> {
+    var from = octets.Read($data)
+    if !from.Skip(4) return .None
+    const size = from.Big(8) else {
+        return .None
+    }
+    const flags = from.Big(2) else {
+        return .None
+    }
+    // Nobody has more properties than these.
+    if hasBit(flags, 0) return .None
+    var all = properReader { flags = flags from = from isWrong = false }
+    var out = NewMessage("", "", octets.New())
+    out.Type = all.words(15)
+    out.Encoding = all.words(14)
+    out.Headers = all.fields()
+    out.IsKept = all.number(12, 1) == 2
+    out.Priority = all.number(11, 1)
+    out.Token = all.words(10)
+    out.ReplyTo = all.words(9)
+    out.Expires = waitOf(all.words(8))
+    out.Id = all.words(7)
+    out.Time = all.number(6, 8)
+    out.Kind = all.words(5)
+    out.User = all.words(4)
+    out.Program = all.words(3)
+    if all.isWrong return .None
+    .Some(head { size = size message = out })
+}
+
+fn waitOf(words String) time.Duration {
+    const wait = parse.U64(words) else {
+        return time.Seconds(0)
+    }
+    if wait > 4294967295 return time.Seconds(0)
+    time.Milliseconds(wait)
+}

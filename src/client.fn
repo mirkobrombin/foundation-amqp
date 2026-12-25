@@ -1,0 +1,304 @@
+package amqp
+
+import keeper
+import octets
+import rand
+import std.concurrent
+import std.text
+import vec
+
+// Asks things from several tasks, which share the connection.
+@concurrent.Transferable()
+struct Handle {
+    jobs Sender<job>
+
+    // Returns another handle to the same client, for another task.
+    fn Clone(self) Handle {
+        Handle { jobs = self.jobs.clone() }
+    }
+
+    // Makes a queue. When there is one with this name and the same settings,
+    // that is fine too.
+    fn MakeQueue(self, config QueueConfig) Task<Result<QueueInfo, Error>> {
+        const fault = nameFault(config.Name, config.Arguments)
+        var named = QueueConfig {
+            Name = text.Copy(config.Name)
+            IsKept = config.IsKept
+            IsOwn = config.IsOwn
+            IsPassing = config.IsPassing
+            Arguments = copyFields(config.Arguments)
+        }
+        if named.Name == "" {
+            named.Name = freshName()
+        }
+        spawn look(self.jobs.clone(), queueOrder(named), $fault)
+    }
+
+    // Tells what a queue holds.
+    fn QueueOf(self, name String) Task<Result<QueueInfo, Error>> {
+        const fault = shortFault(name, "the name")
+        spawn look(self.jobs.clone(), lookOrder(name), $fault)
+    }
+
+    // Removes a queue with its messages. Tells how many there were.
+    fn DropQueue(self, name String) Task<Result<u64, Error>> {
+        self.give(dropQueueOrder(name), shortFault(name, "the name"))
+    }
+
+    // Removes the messages that wait in a queue. Tells how many there were.
+    fn Purge(self, queue String) Task<Result<u64, Error>> {
+        self.give(purgeOrder(queue), shortFault(queue, "the name"))
+    }
+
+    // Makes an exchange. When there is one with this name and the same
+    // settings, that is fine too.
+    fn MakeExchange(self, config ExchangeConfig) Task<Result<u64, Error>> {
+        var fault = nameFault(config.Name, config.Arguments)
+        if config.Name == "" {
+            fault = "an exchange needs a name"
+        }
+        if fault == "" {
+            fault = shortFault(kindName(config.Kind), "the kind")
+        }
+        self.give(exchangeOrder(config), $fault)
+    }
+
+    // Removes an exchange.
+    fn DropExchange(self, name String) Task<Result<u64, Error>> {
+        self.give(dropExchangeOrder(name), shortFault(name, "the name"))
+    }
+
+    // Lets an exchange give messages to a queue.
+    fn Bind(self, binding Binding) Task<Result<u64, Error>> {
+        self.give(bindOrder(binding), bindingFault(binding))
+    }
+
+    // Ends what `Bind` has begun.
+    fn Unbind(self, binding Binding) Task<Result<u64, Error>> {
+        self.give(unbindOrder(binding), bindingFault(binding))
+    }
+
+    fn give(self, $order order, $fault String) Task<Result<u64, Error>> {
+        spawn count(self.jobs.clone(), .Order(order = order), $fault)
+    }
+
+    // Publishes a message. It is done when the server has taken it, which for
+    // a kept message in a kept queue means that it is on the disk.
+    fn Publish(self, message Message) Task<Result<void, Error>> {
+        const wish = wish.Publish(message = message.Copy())
+        spawn finish(self.jobs.clone(), $wish, messageFault(message))
+    }
+
+    // Asks for the messages of a queue, which come as events. Returns the
+    // number of the consumer, which its messages carry.
+    fn Consume(self, config ConsumerConfig) Task<Result<u64, Error>> {
+        var fault = nameFault(config.Queue, config.Arguments)
+        if config.Ahead > 65535 {
+            fault = "no more than 65535 messages can be in work"
+        }
+        const wish = wish.Consume(config = config.copy())
+        spawn count(self.jobs.clone(), $wish, $fault)
+    }
+
+    // Ends a consumer. The messages that it has can still be confirmed.
+    fn Cancel(self, consumer u64) Task<Result<void, Error>> {
+        spawn finish(self.jobs.clone(), .Cancel(consumer = consumer), "")
+    }
+
+    // Tells that a message was worked on, so that the queue forgets it.
+    fn Done(self, delivery Delivery) Task<Result<void, Error>> {
+        self.settle(delivery, true, false)
+    }
+
+    // Gives a message back to its queue, for the next consumer.
+    fn Again(self, delivery Delivery) Task<Result<void, Error>> {
+        self.settle(delivery, false, true)
+    }
+
+    // Tells that a message cannot be worked on. The queue drops it, or gives
+    // it to the exchange for such messages if it has one.
+    fn Never(self, delivery Delivery) Task<Result<void, Error>> {
+        self.settle(delivery, false, false)
+    }
+
+    fn settle(
+        self,
+        delivery Delivery,
+        isDone bool,
+        isBack bool
+    ) Task<Result<void, Error>> {
+        const answer = answer {
+            consumer = delivery.Consumer
+            tag = delivery.tag
+            round = delivery.round
+            isDone = isDone
+            isBack = isBack
+        }
+        spawn finish(self.jobs.clone(), .Settle(answer = answer), "")
+    }
+}
+
+fn nameFault(name String, arguments vec.Vec<Field>) String {
+    const fault = shortFault(name, "the name")
+    if fault != "" return fault
+    fieldsFault(arguments)
+}
+
+fn bindingFault(binding Binding) String {
+    const fault = nameFault(binding.Queue, binding.Arguments)
+    if fault != "" return fault
+    const other = shortFault(binding.Exchange, "the exchange")
+    if other != "" return other
+    shortFault(binding.Key, "the key")
+}
+
+// Makes a name that no other queue has.
+fn freshName() String {
+    const source = rand.FromSystem() else reason {
+        panic(reason)
+    }
+    var random = source
+    var out = octets.New()
+    out.PushBig(random.Next(), 8)
+    out.PushBig(random.Next(), 8)
+    "own-" + out.Hex()
+}
+
+// Hands a job to the client and waits for what comes of it.
+task hand(
+    $jobs Sender<job>,
+    $wish wish,
+    $fault String
+) Result<found, Error> {
+    if fault != "" return .Err(.Unusable(reason = fault))
+    const Channel { sender receiver } = channel<outcome>(1)
+    const sent = jobs.send(job { wish = wish reply = sender })
+    sent else {
+        return .Err(.Gone)
+    }
+    const received = receiver.receive()
+    // The handle stays here until now, so that the client does not end before.
+    discard jobs
+    const got = received else {
+        return .Err(.Gone)
+    }
+    const outcome { result } = got
+    result
+}
+
+task finish(
+    $jobs Sender<job>,
+    $wish wish,
+    $fault String
+) Result<void, Error> {
+    const handing = spawn hand($jobs, $wish, $fault)
+    const handed = $handing.wait()
+    match handed {
+        Ok(found): .Ok
+        Err(reason): .Err(reason)
+    }
+}
+
+task count(
+    $jobs Sender<job>,
+    $wish wish,
+    $fault String
+) Result<u64, Error> {
+    const handing = spawn hand($jobs, $wish, $fault)
+    const handed = $handing.wait()
+    match handed {
+        Ok(found): .Ok(found.number)
+        Err(reason): .Err(reason)
+    }
+}
+
+task look(
+    $jobs Sender<job>,
+    $order order,
+    $fault String
+) Result<QueueInfo, Error> {
+    const handing = spawn hand($jobs, .Order(order = order), $fault)
+    const handed = $handing.wait()
+    const known = handed else reason {
+        return .Err(reason)
+    }
+    const found { number other name } = known
+    .Ok(QueueInfo { Name = name Messages = number Consumers = other })
+}
+
+// Speaks to one server over one connection, and gets it back when it is lost.
+struct Client {
+    // Asks things. Give other tasks a clone of it.
+    Handle Handle
+    // Gives messages and news about the connection, in order. When nobody
+    // takes them the client stops reading. Dropping it ends the client.
+    Events Receiver<Event>
+    // Holds the tasks behind the client. Keep it as long as you need them.
+    Running own Running
+}
+
+// The tasks behind a client.
+struct Running {
+    inner own keeper.Running
+
+    // Waits until all handles are gone and the server knows all that was
+    // confirmed.
+    fn Wait($self) Task<void> {
+        const Running { inner } = self
+        inner.Wait()
+    }
+}
+
+// Connects to a server. Later on the client connects again by itself.
+fn Open(config Config) Task<Result<Client, Error>> {
+    spawn open(config.Copy())
+}
+
+task open($config Config) Result<Client, Error> {
+    const entering = spawn enter(config.Copy())
+    const entered = $entering.wait()
+    const start = entered else reason {
+        return .Err(reason)
+    }
+    const keeper.Fresh { Line Word } = start
+    const state = state {
+        config = config
+        terms = Word
+        round = 1
+        lastId = 0
+        orders = vec.New<sentOrder>()
+        repeats = 0
+        held = octets.New()
+        facts = vec.New<fact>()
+        publishers = vec.New<publisher>()
+        consumers = vec.New<consumer>()
+        closing = vec.NewWords()
+        gatherings = vec.New<gathering>()
+        fault = ""
+        events = vec.New<Event>()
+        ready = vec.New<keeper.Due<outcome>>()
+        written = vec.New<Sender<outcome>>()
+    }
+    var hello = octets.New()
+    addMethod(&hello, 1, openMethod())
+    const kept = keeper.Keep<state, job, Event, outcome, terms>(
+        $state,
+        $Line,
+        $hello
+    )
+    const keeper.Kept { Jobs Events Running } = kept
+    .Ok(Client {
+        Handle = Handle { jobs = Jobs }
+        Events = Events
+        Running = own Running { inner = Running }
+    })
+}
+
+task reconnect($config Config) Result<keeper.Fresh<terms>, String> {
+    const entering = spawn enter($config)
+    const entered = $entering.wait()
+    match entered {
+        Ok(start): .Ok(start)
+        Err(reason): .Err(Reason(reason))
+    }
+}

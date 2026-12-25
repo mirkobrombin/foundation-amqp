@@ -1,0 +1,391 @@
+package amqp
+
+import octets
+import std.text
+import vec
+
+// The part of the talk that gets messages.
+methods state {
+    fn consume(
+        &self,
+        $config ConsumerConfig,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        const channel = self.freeChannel() else {
+            self.give($reply, noChannel())
+            return
+        }
+        self.lastId += 1
+        // While the things from before are made again, all consumers wait.
+        if self.repeats == 0 {
+            addConsumer(&out, channel, config)
+        }
+        self.consumers.Push(consumer {
+            id = self.lastId
+            channel = channel
+            config = config
+            reply = .Some(reply)
+            open = 0
+            isBegun = false
+            isEnded = false
+        })
+    }
+
+    fn begin(&self, channel u64) void {
+        const reply = self.replyOf(channel) else {
+            return
+        }
+        const place = self.consumerAt(channel) else {
+            return
+        }
+        var id u64 = 0
+        discard self.consumers.Edit(
+            place,
+            fn(&one consumer) void capture(&id) {
+                one.isBegun = true
+                id = one.id
+            }
+        )
+        self.give($reply, number(id))
+    }
+
+    // Takes out who waits for a consumer.
+    fn replyOf(&self, channel u64) Option<Sender<outcome>> {
+        const place = self.consumerAt(channel) else {
+            return .None
+        }
+        const found = self.consumers.Remove(place) else {
+            return .None
+        }
+        var consumer = found
+        const reply = replace consumer.reply with .None
+        self.consumers.Push($consumer)
+        reply
+    }
+
+    fn cancel(
+        &self,
+        id u64,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        const place = self.consumerOf(id) else {
+            self.give($reply, noConsumer())
+            return
+        }
+        const found = self.consumers.Remove(place) else {
+            return
+        }
+        var consumer = found
+        if consumer.isEnded || consumer.reply.IsSome() {
+            self.consumers.Push($consumer)
+            self.give($reply, noConsumer())
+            return
+        }
+        if self.repeats > 0 {
+            // It has not begun over this connection.
+            self.give($reply, number(0))
+            return
+        }
+        var asking = method(60, 30)
+        addShort(&asking, consumerTag())
+        asking.Push(0)
+        addMethod(&out, consumer.channel, asking)
+        consumer.reply = .Some(reply)
+        self.consumers.Push($consumer)
+    }
+
+    // Notes that a consumer gets no more messages. Those in work can still be
+    // confirmed, so its channel stays until all are.
+    fn stop(&self, channel u64, reason String, &out octets.Octets) void {
+        const place = self.consumerAt(channel) else {
+            return
+        }
+        var id u64 = 0
+        discard self.consumers.Edit(
+            place,
+            fn(&one consumer) void capture(&id) {
+                one.isEnded = true
+                id = one.id
+            }
+        )
+        const waiting = self.replyOf(channel)
+        match waiting {
+            Some(reply): self.give($reply, number(0))
+            None: {}
+        }
+        if reason != "" {
+            self.end(id, reason)
+        }
+        self.closeIfDone(channel, &out)
+    }
+
+    fn end(&self, id u64, reason String) void {
+        const ending = Ending { Consumer = id Reason = text.Copy(reason) }
+        self.events.Push(.Ended(ending = ending))
+    }
+
+    fn closeIfDone(&self, channel u64, &out octets.Octets) void {
+        const place = self.consumerAt(channel) else {
+            return
+        }
+        var isDone = false
+        discard self.consumers.Visit(
+            place,
+            fn(one consumer) void capture(&isDone) {
+                isDone = one.isEnded && one.open == 0
+            }
+        )
+        if !isDone return
+        discard self.consumers.Remove(place)
+        self.closing.Push(channel)
+        addMethod(&out, channel, closeMethod(20, 40))
+    }
+
+    // The server has closed the channel of a consumer.
+    fn endConsumer(&self, channel u64, reason String) void {
+        const place = self.consumerAt(channel) else {
+            return
+        }
+        const found = self.consumers.Remove(place) else {
+            return
+        }
+        const consumer {
+            id
+            channel as same
+            config
+            reply
+            open
+            isBegun
+            isEnded
+        } = found
+        match reply {
+            Some(waiting): self.give($waiting, refused(reason))
+            None: {}
+        }
+        // Whoever waits for the start knows it already.
+        if isBegun && !isEnded {
+            self.end(id, reason)
+        }
+    }
+
+    fn loseConsumers(&self) void {
+        const all = replace self.consumers with vec.New<consumer>()
+        var left = all
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            const consumer {
+                id
+                channel
+                config
+                reply
+                open
+                isBegun
+                isEnded
+            } = next
+            const hasReply = reply.IsSome()
+            match reply {
+                Some(waiting): self.give($waiting, lost())
+                None: {}
+            }
+            // One that shall end does not come back, nor one that nobody knows.
+            if hasReply || isEnded || !isBegun continue
+            self.consumers.Push(consumer {
+                id = id
+                channel = channel
+                config = config
+                reply = .None
+                open = 0
+                isBegun = true
+                isEnded = false
+            })
+        }
+    }
+
+    fn settle(
+        &self,
+        answer answer,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        // Messages of careless consumers are done already.
+        if answer.round == 0 {
+            self.give($reply, number(0))
+            return
+        }
+        if answer.round != self.round {
+            self.give($reply, failure(.Old))
+            return
+        }
+        const place = self.consumerOf(answer.consumer) else {
+            self.give($reply, failure(.Old))
+            return
+        }
+        var channel u64 = 0
+        discard self.consumers.Edit(
+            place,
+            fn(&one consumer) void capture(&channel) {
+                channel = one.channel
+                if one.open > 0 {
+                    one.open -= 1
+                }
+            }
+        )
+        var data = method(60, 80 if answer.isDone else 120)
+        data.PushBig(answer.tag, 8)
+        data.Push(bitOf(answer.isBack, 1))
+        addMethod(&out, channel, data)
+        self.written.Push($reply)
+        self.closeIfDone(channel, &out)
+    }
+
+    fn gatheringAt(self, channel u64) Option<usize> {
+        var out Option<usize> = .None
+        self.gatherings.Each(
+            fn(at usize, one gathering) void capture(&out, channel) {
+                if one.channel == channel {
+                    out = .Some(at)
+                }
+            }
+        )
+        out
+    }
+
+    fn dropGathering(&self, channel u64) void {
+        const place = self.gatheringAt(channel) else {
+            return
+        }
+        discard self.gatherings.Remove(place)
+    }
+
+    fn gather(&self, channel u64, isReturn bool, $arrival arrival) void {
+        self.dropGathering(channel)
+        self.gatherings.Push(gathering {
+            channel = channel
+            isReturn = isReturn
+            arrival = arrival
+            size = 0
+            isKnown = false
+        })
+    }
+
+    fn enterHead(
+        &self,
+        channel u64,
+        $data octets.Octets,
+        &out octets.Octets
+    ) bool {
+        if self.isClosing(channel) return true
+        const head = headOf($data) else {
+            return false
+        }
+        const place = self.gatheringAt(channel) else {
+            return false
+        }
+        const found = self.gatherings.Remove(place) else {
+            return false
+        }
+        const gathering {
+            channel as same
+            isReturn
+            arrival
+            size as before
+            isKnown
+        } = found
+        if isKnown return false
+        const arrival { tag isAgain reason message as start } = arrival
+        const head { size message as rest } = head
+        var message = rest
+        message.Exchange = text.Copy(start.Exchange)
+        message.Key = text.Copy(start.Key)
+        self.enterWhole(
+            gathering {
+            channel = same
+            isReturn = isReturn
+            arrival = arrival {
+                tag = tag
+                isAgain = isAgain
+                reason = reason
+                message = message
+            }
+            size = size
+            isKnown = true
+        },
+            &out
+        )
+        true
+    }
+
+    fn enterBody(
+        &self,
+        channel u64,
+        data octets.Octets,
+        &out octets.Octets
+    ) bool {
+        if self.isClosing(channel) return true
+        const place = self.gatheringAt(channel) else {
+            return false
+        }
+        const found = self.gatherings.Remove(place) else {
+            return false
+        }
+        var gathering = found
+        if !gathering.isKnown return false
+        gathering.arrival.message.Data.Add(data)
+        const size = u64.From(gathering.arrival.message.Data.Len())
+        if size > gathering.size return false
+        self.enterWhole($gathering, &out)
+        true
+    }
+
+    // Hands on a message when all its bytes are there.
+    fn enterWhole(&self, $gathering gathering, &out octets.Octets) void {
+        const size = u64.From(gathering.arrival.message.Data.Len())
+        if size < gathering.size {
+            self.gatherings.Push($gathering)
+            return
+        }
+        const gathering {
+            channel
+            isReturn
+            arrival
+            size as all
+            isKnown
+        } = gathering
+        const arrival { tag isAgain reason message } = arrival
+        if isReturn {
+            self.enterReturn(channel, message)
+            return
+        }
+        const place = self.consumerAt(channel) else {
+            return
+        }
+        var id u64 = 0
+        var round = self.round
+        discard self.consumers.Edit(
+            place,
+            fn(&one consumer) void capture(&id, &round) {
+                id = one.id
+                if one.config.IsCareless {
+                    round = 0
+                } else {
+                    one.open += 1
+                }
+            }
+        )
+        self.events.Push(.Arrived(delivery = Delivery {
+            Message = message
+            Consumer = id
+            IsAgain = isAgain
+            tag = tag
+            round = round
+        }))
+    }
+}
+
+fn noConsumer() outcome {
+    failure(.Unusable(reason = "there is no such consumer"))
+}

@@ -1,0 +1,436 @@
+package amqp
+
+import fakeserver
+import octets
+import std.text
+import std.time
+import vec
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    const out = fakeserver.Start($script) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn configOf(port u64) Config {
+    var out = At("127.0.0.1")
+    out.Port = port
+    out.Timeout = time.Seconds(5)
+    out
+}
+
+fn hex(words String) octets.Octets {
+    const out = octets.FromHex(words) else {
+        panic("no bytes")
+    }
+    out
+}
+
+fn expectMethod(
+    &script fakeserver.Script,
+    channel u64,
+    data octets.Octets
+) void {
+    var out = octets.New()
+    addMethod(&out, channel, data)
+    script.Expect(out)
+}
+
+// Sends a method that is given in hex.
+fn say(&script fakeserver.Script, channel u64, words String) void {
+    var out = octets.New()
+    addMethod(&out, channel, hex(words))
+    script.Send(out)
+}
+
+fn limits() terms {
+    terms { channels = 10 largest = 4088 silence = 60 }
+}
+
+// Lets the client in.
+fn welcome(&script fakeserver.Script) void {
+    script.Expect(hex("414d515000000901"))
+    say(&script, 0, "000a000a" + "0009" + "00000000" + "00000000" + "00000000")
+    expectMethod(&script, 0, startMethod(configOf(1)))
+    say(&script, 0, "000a001e" + "000a" + "00001000" + "003c")
+    expectMethod(&script, 0, tuneMethod(limits()))
+    expectMethod(&script, 0, spaceMethod("/"))
+    say(&script, 0, "000a0029" + "00")
+    expectMethod(&script, 1, openMethod())
+}
+
+fn opened(port u64) Client {
+    const opening = Open(configOf(port))
+    const out = $opening.wait() else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn did($doing Task<Result<void, Error>>) String {
+    match $doing.wait() {
+        Ok: ""
+        Err(reason): Reason(reason)
+    }
+}
+
+fn counted($doing Task<Result<u64, Error>>) String {
+    match $doing.wait() {
+        Ok(number): text.Copy("done " + textOfNumber(number))
+        Err(reason): Reason(reason)
+    }
+}
+
+fn textOfNumber(number u64) String {
+    var out = octets.New()
+    out.Push(number)
+    out.Hex()
+}
+
+fn arrivedLine(message Message) String {
+    message.Key + "=" + textOf(message.Data)
+}
+
+fn lineOf(event Event) String {
+    match event {
+        Arrived(delivery): arrivedLine(delivery.Message)
+        Ended(ending): "ended " + ending.Reason
+        Problem(reason): "problem " + reason
+        Lost(reason): "lost"
+        Back: "back"
+    }
+}
+
+struct read {
+    events Receiver<Event>
+    line String
+    deliveries vec.Vec<Delivery>
+}
+
+task collect($events Receiver<Event>, count usize) read {
+    var line = ""
+    var deliveries = vec.New<Delivery>()
+    var left = count
+    while left > 0 {
+        const received = events.receive()
+        const event = received else {
+            break
+        }
+        line += lineOf(event) + "; "
+        match event {
+            Arrived(delivery): deliveries.Push($delivery)
+            _: {}
+        }
+        left -= 1
+    }
+    read { events = events line = line deliveries = deliveries }
+}
+
+fn field(name String, $value Value) Field {
+    Field { Name = text.Copy(name) Value = value }
+}
+
+test "values" {
+    var inner = vec.New<Value>()
+    inner.Push(.Integer(value = -2))
+    inner.Push(.Words(value = "ab"))
+    var fields = vec.New<Field>()
+    fields.Push(field("n", .Nothing))
+    fields.Push(field("f", .Flag(value = true)))
+    fields.Push(field("r", .Real(value = 1.5)))
+    fields.Push(field("t", .Time(value = 1)))
+    fields.Push(field("d", .Data(value = hex("ff"))))
+    fields.Push(field("l", .List(values = inner)))
+    var out = octets.New()
+    addFields(&out, fields)
+    const start = "016e56" + "01667401" + "0172643ff8000000000000"
+    const middle = "0174540000000000000001" + "01647800000001ff"
+    const list = "6cfffffffffffffffe" + "53000000026162"
+    const all = start + middle + "016c4100000010" + list
+    expect(out.Hex() == "0000003c" + all)
+    var from = octets.Read($out)
+    const back = takeFields(&from, 0) else {
+        panic("no fields")
+    }
+    var again = octets.New()
+    addFields(&again, back)
+    expect(again.Hex() == "0000003c" + all)
+}
+
+fn numberOf(words String) i64 {
+    var from = octets.Read(hex(words))
+    const value = takeValue(&from, 0) else {
+        panic("no value")
+    }
+    match value {
+        Integer(number): number
+        _: panic("no number")
+    }
+}
+
+test "numbers of other sizes" {
+    expect(numberOf("62ff") == -1)
+    expect(numberOf("42ff") == 255)
+    expect(numberOf("73fffe") == -2)
+    expect(numberOf("75fffe") == 65534)
+    expect(numberOf("49fffffffd") == -3)
+    expect(numberOf("69fffffffd") == 4294967293)
+    var from = octets.Read(hex("4402000000fa"))
+    const value = takeValue(&from, 0) else {
+        panic("no value")
+    }
+    match value {
+        Real(number): expect(number == 2.5)
+        _: panic("no number")
+    }
+}
+
+test "values that are not whole" {
+    var short = octets.Read(hex("5300000005" + "61"))
+    expect(takeValue(&short, 0).IsNone())
+    var unknown = octets.Read(hex("3f00"))
+    expect(takeValue(&unknown, 0).IsNone())
+    // Lists within lists, deeper than anybody needs.
+    var deep = octets.New()
+    var left = 40
+    while left > 0 {
+        var next = octets.FromText("A")
+        addLong(&next, deep)
+        deep = next
+        left -= 1
+    }
+    var from = octets.Read($deep)
+    expect(takeValue(&from, 0).IsNone())
+}
+
+test "properties" {
+    var one = NewMessage("e", "k", octets.FromText("abc"))
+    one.Type = "text/plain"
+    one.Headers.Push(field("a", .Integer(value = 1)))
+    one.Priority = 4
+    one.ReplyTo = "back"
+    one.Expires = time.Milliseconds(1500)
+    one.Time = 9
+    one.Program = "p"
+    var out = octets.New()
+    addHead(&out, one)
+    const head = headOf($out) else {
+        panic("no head")
+    }
+    expect(head.size == 3)
+    expect(head.message.Type == "text/plain")
+    expect(head.message.Headers.Len() == 1)
+    expect(head.message.IsKept)
+    expect(head.message.Priority == 4)
+    expect(head.message.ReplyTo == "back")
+    expect(head.message.Expires.Nanoseconds() == 1500000000)
+    expect(head.message.Time == 9)
+    expect(head.message.Program == "p")
+    expect(head.message.Id == "")
+    expect(headOf(hex("003c0000")).IsNone())
+}
+
+test "addresses" {
+    const found = FromAddress("amqps://anna:a%2Fb@example.com/my%2Fshop") else {
+        panic("no address")
+    }
+    expect(found.Port == 5671)
+    expect(found.User == "anna")
+    expect(found.Password == "a/b")
+    expect(found.Space == "my/shop")
+    expect(found.Secure.IsSome())
+    const plain = FromAddress("amqp://example.com:1234/") else {
+        panic("no address")
+    }
+    expect(plain.Port == 1234)
+    expect(plain.User == "guest")
+    expect(plain.Space == "/")
+    expect(FromAddress("http://example.com").IsNone())
+}
+
+test "large messages go in pieces" {
+    var data = octets.New()
+    data.Resize(10, 65)
+    var out = octets.New()
+    addMessage(&out, 2, NewMessage("", "q", data), 4)
+    const first = "03000200000004" + "41414141" + "ce"
+    const last = "03000200000002" + "4141" + "ce"
+    expect(text.EndsWith(out.Hex(), first + first + last))
+}
+
+// Expects the first message of a channel, which asks for confirmation.
+fn expectFirst(
+    &script fakeserver.Script,
+    channel u64,
+    message Message
+) void {
+    expectMethod(&script, channel, openMethod())
+    expectMethod(&script, channel, hex("0055000a00"))
+    var out = octets.New()
+    addMessage(&out, channel, message, 4088)
+    script.Expect(out)
+}
+
+test "the server confirms, refuses and gives back" {
+    const plain = NewMessage("e", "k", octets.FromText("one"))
+    const must = ToQueue("q", octets.FromText("two"))
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    expectFirst(&script, 2, plain)
+    say(&script, 2, "003c0050" + "0000000000000001" + "00")
+    expectFirst(&script, 3, must)
+    // It comes back before it is confirmed.
+    say(&script, 3, "003c0032" + "0138" + "026e6f" + "00" + "0171")
+    var head = octets.New()
+    addHead(&head, must)
+    var parts = octets.New()
+    addFrame(&parts, 2, 3, head)
+    addFrame(&parts, 3, 3, octets.FromText("two"))
+    script.Send(parts)
+    say(&script, 3, "003c0050" + "0000000000000001" + "00")
+    var again = octets.New()
+    addMessage(&again, 2, plain, 4088)
+    script.Expect(again)
+    say(&script, 2, "003c0078" + "0000000000000002" + "00")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    expect(did(Handle.Publish(plain)) == "")
+    expect(did(Handle.Publish(must)) == "no queue takes the message")
+    const fault = did(Handle.Publish(plain))
+    expect(fault == "the server could not take the message")
+    expect($Done.wait() == "")
+    discard Events
+    discard Running
+}
+
+test "a refused order does not hurt the next one" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    expectMethod(&script, 1, purgeOrder("a").data)
+    say(&script, 1, "00140028" + "0194" + "026e6f" + "0032001e")
+    expectMethod(&script, 1, method(20, 41))
+    expectMethod(&script, 1, openMethod())
+    expectMethod(&script, 1, purgeOrder("b").data)
+    say(&script, 1, "0014000b" + "00000000")
+    say(&script, 1, "0032001f" + "00000007")
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    expect(counted(Handle.Purge("a")) == "no")
+    expect(counted(Handle.Purge("b")) == "done 07")
+    expect($Done.wait() == "")
+    discard Events
+    discard Running
+}
+
+// Sends a message for the consumer in a channel.
+fn deliver(&script fakeserver.Script, channel u64, tag String) void {
+    say(
+        &script,
+        channel,
+        "003c003c" + "036f6e65" + tag + "00" + "00" + "0171"
+    )
+    var head = octets.New()
+    addHead(&head, ToQueue("q", octets.FromText("hi")))
+    var out = octets.New()
+    addFrame(&out, 2, channel, head)
+    addFrame(&out, 3, channel, octets.FromText("h"))
+    addFrame(&out, 3, channel, octets.FromText("i"))
+    script.Send(out)
+}
+
+fn expectConsumer(&script fakeserver.Script, channel u64) void {
+    var out = octets.New()
+    addConsumer(&out, channel, NewConsumer("q"))
+    script.Expect(out)
+    say(&script, channel, "003c0015" + "036f6e65")
+}
+
+test "a new connection makes all things again" {
+    const queue = queueOrder(NewQueue("q"))
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    expectMethod(&script, 1, queue.data)
+    say(&script, 1, "0032000b" + "0171" + "00000000" + "00000000")
+    expectConsumer(&script, 2)
+    deliver(&script, 2, "0000000000000001")
+    // It leaves, and what was not confirmed comes again.
+    script.Leave()
+    welcome(&script)
+    expectMethod(&script, 1, queue.data)
+    say(&script, 1, "0032000b" + "0171" + "00000000" + "00000000")
+    expectConsumer(&script, 2)
+    deliver(&script, 2, "0000000000000001")
+    expectMethod(&script, 2, hex("003c0050" + "0000000000000001" + "00"))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    const making = Handle.MakeQueue(NewQueue("q"))
+    const made = $making.wait() else reason {
+        panic(Reason(reason))
+    }
+    expect(made.Name == "q")
+    expect(counted(Handle.Consume(NewConsumer("q"))) == "done 01")
+    const reading = spawn collect($Events, 4)
+    const all = $reading.wait()
+    const read { events line deliveries } = all
+    expect(line == "q=hi; lost; back; q=hi; ")
+    const old = deliveries.At(0, copyDelivery) else {
+        panic("no delivery")
+    }
+    expect(did(Handle.Done(old)) == "the message went back to its queue")
+    const fresh = deliveries.At(1, copyDelivery) else {
+        panic("no delivery")
+    }
+    expect(did(Handle.Done(fresh)) == "")
+    expect($Done.wait() == "")
+    discard events
+    discard Running
+}
+
+fn copyDelivery(from Delivery) Delivery {
+    from.Copy()
+}
+
+test "a consumer ends with its queue" {
+    var script = fakeserver.NewScript()
+    welcome(&script)
+    expectConsumer(&script, 2)
+    say(&script, 2, "003c001e" + "036f6e65" + "01")
+    expectMethod(&script, 2, closeMethod(20, 40))
+    say(&script, 2, "00140029")
+    expectMethod(&script, 0, closeMethod(10, 50))
+    const fakeserver.Server { Host Port Done } = started($script)
+    const client = opened(Port)
+    const Client { Handle Events Running } = client
+    expect(counted(Handle.Consume(NewConsumer("q"))) == "done 01")
+    const reading = spawn collect($Events, 1)
+    const all = $reading.wait()
+    const read { events line deliveries } = all
+    expect(line == "ended the queue is gone; ")
+    const fault = did(Handle.Cancel(1))
+    expect(fault == "there is no such consumer")
+    discard Handle
+    const ending = Running.Wait()
+    $ending.wait()
+    expect($Done.wait() == "")
+    discard events
+}
+
+test "what is refused before it is sent" {
+    var long = octets.New()
+    long.Resize(256, 65)
+    const name = textOf(long)
+    var one = ToQueue(name, octets.New())
+    expect(messageFault(one) == "the key is longer than 255 bytes")
+    one.Key = "q"
+    expect(messageFault(one) == "")
+    var inner = vec.New<Field>()
+    inner.Push(field(name, .Nothing))
+    one.Headers.Push(field("t", .Table(fields = inner)))
+    expect(messageFault(one) != "")
+    const tight = hex("000a001e" + "0000" + "00000010" + "0000")
+    expect(termsOf($tight, configOf(1)).IsNone())
+}

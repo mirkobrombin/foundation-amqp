@@ -1,0 +1,358 @@
+package amqp
+
+import octets
+import std.text
+import vec
+
+// A queue, which holds messages until somebody has worked on them.
+struct QueueConfig {
+    // Holds the name. When it is empty, the client makes one.
+    Name String
+    // Tells that the queue is there again when the server starts again.
+    IsKept bool
+    // Tells that only this client uses the queue. It ends with the
+    // connection, and comes back empty with the next one.
+    IsOwn bool
+    // Tells that the queue ends with its last consumer.
+    IsPassing bool
+    // Holds more settings, such as `x-message-ttl`.
+    Arguments vec.Vec<Field>
+}
+
+// What a queue holds.
+struct QueueInfo {
+    // Holds the name.
+    Name String
+    // Holds how many messages wait for a consumer.
+    Messages u64
+    // Holds how many consumers there are.
+    Consumers u64
+}
+
+// How an exchange chooses the queues for a message.
+enum Kind {
+    // It takes the queues that are bound with the key of the message.
+    Direct
+    // It takes all queues.
+    Fanout
+    // It takes the queues whose key fits. There `*` stands for one part
+    // between dots, and `#` for any number of them.
+    Topic
+    // It takes the queues whose arguments fit the headers.
+    Headers
+    // A kind that a plugin of the server has.
+    Other(name String)
+}
+
+// An exchange, which gives messages to queues.
+struct ExchangeConfig {
+    // Holds the name.
+    Name String
+    // Tells how it chooses the queues.
+    Kind Kind
+    // Tells that it is there again when the server starts again.
+    IsKept bool
+    // Tells that it ends with its last queue.
+    IsPassing bool
+    // Tells that programs cannot publish to it, but other exchanges can.
+    IsInner bool
+    // Holds more settings, such as `alternate-exchange`.
+    Arguments vec.Vec<Field>
+}
+
+// A bond between a queue and an exchange.
+struct Binding {
+    // Holds the name of the queue.
+    Queue String
+    // Holds the name of the exchange.
+    Exchange String
+    // Holds the key, whose meaning depends on the exchange.
+    Key String
+    // Holds the values that an exchange of the kind `Headers` compares.
+    Arguments vec.Vec<Field>
+}
+
+// Who gets messages out of a queue, and how.
+struct ConsumerConfig {
+    // Holds the name of the queue.
+    Queue String
+    // Holds how many messages may be in work at once. The server sends no
+    // more until some of them are done.
+    Ahead u64
+    // Tells that nobody else may take messages out of the queue.
+    IsAlone bool
+    // Tells that a message counts as done as soon as it is sent. When the
+    // program fails, it is lost.
+    IsCareless bool
+    // Holds more settings, such as `x-priority`.
+    Arguments vec.Vec<Field>
+
+    fn copy(self) ConsumerConfig {
+        ConsumerConfig {
+            Queue = text.Copy(self.Queue)
+            Ahead = self.Ahead
+            IsAlone = self.IsAlone
+            IsCareless = self.IsCareless
+            Arguments = copyFields(self.Arguments)
+        }
+    }
+}
+
+// Makes settings for a queue that is kept.
+fn NewQueue(name String) QueueConfig {
+    QueueConfig {
+        Name = text.Copy(name)
+        IsKept = true
+        IsOwn = false
+        IsPassing = false
+        Arguments = vec.New<Field>()
+    }
+}
+
+// Makes settings for a queue of this client alone, with a name that the client
+// makes.
+fn OwnQueue() QueueConfig {
+    var out = NewQueue("")
+    out.IsKept = false
+    out.IsOwn = true
+    out
+}
+
+// Makes settings for an exchange that is kept.
+fn NewExchange(name String, kind Kind) ExchangeConfig {
+    ExchangeConfig {
+        Name = text.Copy(name)
+        Kind = copyKind(kind)
+        IsKept = true
+        IsPassing = false
+        IsInner = false
+        Arguments = vec.New<Field>()
+    }
+}
+
+fn copyKind(kind Kind) Kind {
+    match kind {
+        Direct: .Direct
+        Fanout: .Fanout
+        Topic: .Topic
+        Headers: .Headers
+        Other(name): .Other(name = text.Copy(name))
+    }
+}
+
+// Makes a bond between a queue and an exchange.
+fn NewBinding(queue String, exchange String, key String) Binding {
+    Binding {
+        Queue = text.Copy(queue)
+        Exchange = text.Copy(exchange)
+        Key = text.Copy(key)
+        Arguments = vec.New<Field>()
+    }
+}
+
+// Makes settings for a consumer that confirms each message, with up to 20 in
+// work.
+fn NewConsumer(queue String) ConsumerConfig {
+    ConsumerConfig {
+        Queue = text.Copy(queue)
+        Ahead = 20
+        IsAlone = false
+        IsCareless = false
+        Arguments = vec.New<Field>()
+    }
+}
+
+fn kindName(kind Kind) String {
+    match kind {
+        Direct: "direct"
+        Fanout: "fanout"
+        Topic: "topic"
+        Headers: "headers"
+        Other(name): text.Copy(name)
+    }
+}
+
+// Something that the client has made. A new connection makes it again, for it
+// may be gone.
+struct fact {
+    queue String
+    exchange String
+    data octets.Octets
+
+    fn copy(self) fact {
+        fact {
+            queue = text.Copy(self.queue)
+            exchange = text.Copy(self.exchange)
+            data = self.data.Copy()
+        }
+    }
+}
+
+// What an order changes in the things that the client has made.
+enum change {
+    Nothing
+    Made(fact fact)
+    NoQueue(name String)
+    NoExchange(name String)
+    // Holds the bond as it was made.
+    NoBond(data octets.Octets)
+}
+
+struct order {
+    data octets.Octets
+    change change
+}
+
+fn queueOrder(config QueueConfig) order {
+    var out = method(50, 10)
+    out.PushBig(0, 2)
+    addShort(&out, config.Name)
+    var bits = bitOf(config.IsKept, 1)
+    bits = bits | bitOf(config.IsOwn, 2)
+    bits = bits | bitOf(config.IsPassing, 3)
+    out.Push(bits)
+    addFields(&out, config.Arguments)
+    made(config.Name, "", $out)
+}
+
+fn made(queue String, exchange String, $data octets.Octets) order {
+    const fact = fact {
+        queue = text.Copy(queue)
+        exchange = text.Copy(exchange)
+        data = data.Copy()
+    }
+    order { data = data change = .Made(fact = fact) }
+}
+
+fn exchangeOrder(config ExchangeConfig) order {
+    var out = method(40, 10)
+    out.PushBig(0, 2)
+    addShort(&out, config.Name)
+    addShort(&out, kindName(config.Kind))
+    var bits = bitOf(config.IsKept, 1)
+    bits = bits | bitOf(config.IsPassing, 2)
+    bits = bits | bitOf(config.IsInner, 3)
+    out.Push(bits)
+    addFields(&out, config.Arguments)
+    made("", config.Name, $out)
+}
+
+// Asks about a queue without making it.
+fn lookOrder(name String) order {
+    var out = method(50, 10)
+    out.PushBig(0, 2)
+    addShort(&out, name)
+    out.Push(1)
+    out.PushBig(0, 4)
+    order { data = out change = .Nothing }
+}
+
+fn bindData(binding Binding) octets.Octets {
+    var out = method(50, 20)
+    out.PushBig(0, 2)
+    addShort(&out, binding.Queue)
+    addShort(&out, binding.Exchange)
+    addShort(&out, binding.Key)
+    out.Push(0)
+    addFields(&out, binding.Arguments)
+    out
+}
+
+fn bindOrder(binding Binding) order {
+    const data = bindData(binding)
+    made(binding.Queue, binding.Exchange, $data)
+}
+
+fn unbindOrder(binding Binding) order {
+    var out = method(50, 50)
+    out.PushBig(0, 2)
+    addShort(&out, binding.Queue)
+    addShort(&out, binding.Exchange)
+    addShort(&out, binding.Key)
+    addFields(&out, binding.Arguments)
+    order { data = out change = .NoBond(data = bindData(binding)) }
+}
+
+fn dropQueueOrder(name String) order {
+    var out = method(50, 40)
+    out.PushBig(0, 2)
+    addShort(&out, name)
+    out.Push(0)
+    order { data = out change = .NoQueue(name = text.Copy(name)) }
+}
+
+fn purgeOrder(name String) order {
+    var out = method(50, 30)
+    out.PushBig(0, 2)
+    addShort(&out, name)
+    out.Push(0)
+    order { data = out change = .Nothing }
+}
+
+fn dropExchangeOrder(name String) order {
+    var out = method(40, 20)
+    out.PushBig(0, 2)
+    addShort(&out, name)
+    out.Push(0)
+    order { data = out change = .NoExchange(name = text.Copy(name)) }
+}
+
+fn isGone(fact fact, change change) bool {
+    match change {
+        NoQueue(name): text.Equal(fact.queue, name)
+        NoExchange(name): text.Equal(fact.exchange, name)
+        NoBond(data): fact.data.Equal(data)
+        Made(other): fact.data.Equal(other.data)
+        Nothing: false
+    }
+}
+
+// Applies a change to the things that the client has made.
+fn apply(&facts vec.Vec<fact>, $change change) void {
+    var at usize = 0
+    while at < facts.Len() {
+        var isOver = false
+        discard facts.Visit(
+            at,
+            fn(one fact) void capture(&isOver, change) {
+                isOver = isGone(one, change)
+            }
+        )
+        if isOver {
+            discard facts.Remove(at)
+        } else {
+            at += 1
+        }
+    }
+    match change {
+        Made(fact): facts.Push($fact)
+        _: {}
+    }
+}
+
+// Asks for the messages of a queue in a channel of their own.
+fn addConsumer(
+    &out octets.Octets,
+    channel u64,
+    config ConsumerConfig
+) void {
+    addMethod(&out, channel, openMethod())
+    var ahead = method(60, 10)
+    ahead.PushBig(0, 4)
+    ahead.PushBig(config.Ahead, 2)
+    ahead.Push(0)
+    addMethod(&out, channel, ahead)
+    var start = method(60, 20)
+    start.PushBig(0, 2)
+    addShort(&start, config.Queue)
+    addShort(&start, consumerTag())
+    const bits = bitOf(config.IsCareless, 1) | bitOf(config.IsAlone, 2)
+    start.Push(bits)
+    addFields(&start, config.Arguments)
+    addMethod(&out, channel, start)
+}
+
+// There is one consumer in each channel, so all have the same name.
+fn consumerTag() String {
+    "one"
+}

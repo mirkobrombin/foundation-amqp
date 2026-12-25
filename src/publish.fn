@@ -1,0 +1,205 @@
+package amqp
+
+import octets
+import std.text
+import vec
+
+// The part of the talk that sends messages.
+methods state {
+    fn publish(
+        &self,
+        message Message,
+        $reply Sender<outcome>,
+        &out octets.Octets
+    ) void {
+        const place = self.publisherFor(message.Exchange) else {
+            self.give($reply, noChannel())
+            return
+        }
+        const found = self.publishers.Remove(place) else {
+            return
+        }
+        var publisher = found
+        var all = octets.New()
+        if publisher.last == 0 {
+            // The server shall tell when it has taken a message.
+            addMethod(&all, publisher.channel, openMethod())
+            var asking = method(85, 10)
+            asking.Push(0)
+            addMethod(&all, publisher.channel, asking)
+        }
+        publisher.last += 1
+        addMessage(&all, publisher.channel, message, self.terms.largest)
+        var data = octets.New()
+        if message.MustArrive {
+            data = message.Data.Copy()
+        }
+        publisher.open.Push(sentMessage {
+            tag = publisher.last
+            key = text.Copy(message.Key)
+            data = data
+            isReturned = false
+            reply = reply
+        })
+        self.publishers.Push($publisher)
+        if self.repeats > 0 {
+            self.held.Add(all)
+        } else {
+            out.Add(all)
+        }
+    }
+
+    // Returns the place of the publisher for an exchange, a new one if needed.
+    fn publisherFor(&self, exchange String) Option<usize> {
+        const known = self.publisherOf(exchange)
+        if known.IsSome() return known
+        const channel = self.freeChannel() else {
+            return .None
+        }
+        self.publishers.Push(publisher {
+            channel = channel
+            exchange = text.Copy(exchange)
+            last = 0
+            open = vec.New<sentMessage>()
+        })
+        .Some(self.publishers.Len() - 1)
+    }
+
+    fn confirm(&self, channel u64, confirm confirm) void {
+        const place = self.publisherAt(channel) else {
+            return
+        }
+        const found = self.publishers.Remove(place) else {
+            return
+        }
+        const publisher { channel as same exchange last open } = found
+        var waiting = open
+        var left = vec.New<sentMessage>()
+        while !waiting.IsEmpty() {
+            const next = waiting.Remove(0) else {
+                break
+            }
+            const isIt = next.tag == confirm.tag
+            const isBefore = next.tag < confirm.tag && confirm.isAll
+            // A tag of zero stands for all.
+            const isAll = confirm.tag == 0 && confirm.isAll
+            if isIt || isBefore || isAll {
+                self.confirmOne($next, confirm.isTaken)
+            } else {
+                left.Push($next)
+            }
+        }
+        self.publishers.Push(publisher {
+            channel = same
+            exchange = exchange
+            last = last
+            open = left
+        })
+    }
+
+    fn confirmOne(&self, $message sentMessage, isTaken bool) void {
+        const sentMessage { tag key data isReturned reply } = message
+        if isReturned {
+            self.give($reply, failure(.Unrouted))
+            return
+        }
+        if !isTaken {
+            self.give($reply, refused("the server could not take the message"))
+            return
+        }
+        self.give($reply, number(0))
+    }
+
+    // Notes that a message came back. The server names no number, but it works
+    // on the messages in order, so it is the first one that looks the same.
+    fn enterReturn(&self, channel u64, message Message) void {
+        const place = self.publisherAt(channel) else {
+            return
+        }
+        discard self.publishers.Edit(
+            place,
+            fn(&one publisher) void capture(message) {
+                markReturned(&one, message)
+            }
+        )
+    }
+
+    fn endPublisher(&self, place usize, reason String) void {
+        const found = self.publishers.Remove(place) else {
+            return
+        }
+        const publisher { channel exchange last open } = found
+        var waiting = open
+        while !waiting.IsEmpty() {
+            const next = waiting.Remove(0) else {
+                break
+            }
+            const sentMessage { tag key data isReturned reply } = next
+            self.give($reply, refused(reason))
+        }
+    }
+
+    fn losePublishers(&self) void {
+        const all = replace self.publishers with vec.New<publisher>()
+        var left = all
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            const publisher { channel exchange last open } = next
+            self.loseMessages($open)
+        }
+    }
+
+    fn loseMessages(&self, $open vec.Vec<sentMessage>) void {
+        var left = open
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            const sentMessage { tag key data isReturned reply } = next
+            self.give($reply, lost())
+        }
+    }
+
+    fn loseOrders(&self) void {
+        const all = replace self.orders with vec.New<sentOrder>()
+        var left = all
+        while !left.IsEmpty() {
+            const next = left.Remove(0) else {
+                break
+            }
+            const sentOrder { data change reply } = next
+            match reply {
+                Some(waiting): self.give($waiting, lost())
+                None: {}
+            }
+        }
+    }
+}
+
+fn noChannel() outcome {
+    failure(.Unusable(reason = "the server allows no more channels"))
+}
+
+fn isSame(sent sentMessage, message Message) bool {
+    if sent.isReturned || !text.Equal(sent.key, message.Key) return false
+    sent.data.Equal(message.Data)
+}
+
+fn markReturned(&publisher publisher, message Message) void {
+    var place Option<usize> = .None
+    publisher.open.Each(
+        fn(at usize, one sentMessage) void capture(&place, message) {
+            if place.IsNone() && isSame(one, message) {
+                place = .Some(at)
+            }
+        }
+    )
+    const at = place else {
+        return
+    }
+    discard publisher.open.Edit(at, fn(&one sentMessage) void {
+        one.isReturned = true
+    })
+}

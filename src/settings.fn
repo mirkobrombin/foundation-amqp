@@ -1,0 +1,120 @@
+package amqp
+
+import octets
+import std.text
+import std.time
+import stream
+import tls
+import uri
+
+// Where a server is, and how to speak to it.
+struct Config {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds the port, which is 5672 most of the time, and 5671 with TLS.
+    Port u64
+    // Holds the TLS settings, or nothing for a connection without TLS.
+    Secure Option<tls.Config>
+    // Holds the user.
+    User String
+    // Holds the password.
+    Password String
+    // Holds the virtual host, a space of its own for queues and exchanges.
+    Space String
+    // Holds a name for this client, which the server shows to those who look
+    // after it.
+    Name String
+    // Holds after how long without a word each side may think that the other
+    // is gone. The server may want less. It is a minute unless changed, and
+    // counts in whole seconds.
+    Silence time.Duration
+    // Holds how long to wait for a connection, 30 seconds unless changed.
+    Timeout time.Duration
+
+    // Returns another one with the same contents.
+    fn Copy(self) Config {
+        Config {
+            Host = text.Copy(self.Host)
+            Port = self.Port
+            Secure = copySecure(self.Secure)
+            User = text.Copy(self.User)
+            Password = text.Copy(self.Password)
+            Space = text.Copy(self.Space)
+            Name = text.Copy(self.Name)
+            Silence = self.Silence
+            Timeout = self.Timeout
+        }
+    }
+
+    fn target(self) stream.Target {
+        var out = stream.To(self.Host, self.Port)
+        out.Timeout = self.Timeout
+        out.Secure = copySecure(self.Secure)
+        out
+    }
+}
+
+fn copySecure(config Option<tls.Config>) Option<tls.Config> {
+    match config {
+        Some(held): .Some(held.Copy())
+        None: .None
+    }
+}
+
+// Makes settings for a server without TLS, with the user `guest` that a new
+// server knows.
+fn At(host String) Config {
+    Config {
+        Host = text.Copy(host)
+        Port = 5672
+        Secure = .None
+        User = "guest"
+        Password = "guest"
+        Space = "/"
+        Name = ""
+        Silence = time.Seconds(60)
+        Timeout = time.Seconds(30)
+    }
+}
+
+// Makes settings for a server with TLS, whose certificate is checked.
+fn SecureAt(host String) Config {
+    var out = At(host)
+    out.Port = 5671
+    out.Secure = .Some(tls.To(host))
+    out
+}
+
+// Reads settings from an address, such as `amqp://user:word@host:5672/space`,
+// or `amqps://` with TLS. Without a space it is `/`.
+fn FromAddress(address String) Option<Config> {
+    const found = uri.Parse(address) else {
+        return .None
+    }
+    const isSecure = found.Scheme == "amqps"
+    if !isSecure && found.Scheme != "amqp" return .None
+    const host = found.Host()
+    if host == "" return .None
+    var out = At(host)
+    if isSecure {
+        out = SecureAt(host)
+    }
+    match found.Port() {
+        Some(port): {
+            out.Port = port
+        }
+        None: {}
+    }
+    if found.Name() != "" {
+        out.User = found.Name()
+        out.Password = found.Password()
+    }
+    const path = octets.FromText(found.Path)
+    if path.Len() > 1 {
+        const space = uri.Decode(textIn(path, 1, path.Len())) else {
+            return .None
+        }
+        out.Space = space
+    }
+    .Some(out)
+}
